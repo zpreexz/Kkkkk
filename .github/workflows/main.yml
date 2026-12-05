@@ -1,0 +1,144 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Preparar pagina
+        run: |
+          set -eux
+          SRC=$(find . -maxdepth 4 -name "*.html" -not -path "./node_modules/*" -not -path "./www/*" | sort | head -n 1)
+          if [ -z "$SRC" ]; then
+            echo "ERRO: nenhum arquivo .html encontrado no repositorio. Envie o index.html para a raiz."
+            ls -la
+            exit 1
+          fi
+          echo "Usando $SRC"
+          mkdir -p www
+          cp "$SRC" www/index.html
+          python3 - <<'PY'
+          p = "www/index.html"
+          s = open(p, encoding="utf-8").read()
+          shim = '''<script>(function(){var o=window.open;window.open=function(u){try{var B=window.Capacitor&&Capacitor.Plugins&&Capacitor.Plugins.Browser;if(B&&u){B.open({url:u});return null}}catch(e){}return o.apply(window,arguments)}})()</script>'''
+          s = s.replace("</head>", shim + "</head>", 1)
+          open(p, "w", encoding="utf-8").write(s)
+          PY
+
+      - name: Criar projeto Capacitor
+        run: |
+          set -eux
+          npm init -y
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/browser@6
+          npx cap init "PocketDesk" com.pclauncher.app --web-dir=www
+          npx cap add android
+          npx cap sync android
+
+      - name: Gerar icones
+        if: ${{ hashFiles('assets/icon-only.png') != '' }}
+        continue-on-error: true
+        run: npx @capacitor/assets generate --android
+
+      - name: Ponte nativa do lancador padrao
+        run: |
+          set -eux
+          F=$(find android/app/src/main/java -name MainActivity.java | head -n 1)
+          PKG=$(grep -m1 '^package ' "$F" | sed 's/package //; s/;//')
+          cat > "$F" <<JAVA
+          package $PKG;
+
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.webkit.JavascriptInterface;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getBridge().getWebView().addJavascriptInterface(new LauncherBridge(), "AndroidLauncher");
+              }
+
+              private class LauncherBridge {
+                  @JavascriptInterface
+                  public boolean isDefault() {
+                      Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
+                      ResolveInfo r = getPackageManager().resolveActivity(i, PackageManager.MATCH_DEFAULT_ONLY);
+                      return r != null && r.activityInfo != null && getPackageName().equals(r.activityInfo.packageName);
+                  }
+
+                  @JavascriptInterface
+                  public void openHomeSettings() {
+                      runOnUiThread(new Runnable() {
+                          @Override
+                          public void run() {
+                              try {
+                                  startActivity(new Intent(Settings.ACTION_HOME_SETTINGS));
+                              } catch (Exception e) {
+                                  startActivity(new Intent(Settings.ACTION_SETTINGS));
+                              }
+                          }
+                      });
+                  }
+              }
+          }
+          JAVA
+          cat "$F" | head -n 5
+
+      - name: Ajustar Android (launcher, paisagem, tela cheia)
+        run: |
+          set -eux
+          python3 - <<'PY'
+          import re
+          m = "android/app/src/main/AndroidManifest.xml"
+          s = open(m, encoding="utf-8").read()
+          s = re.sub(r'(<activity\b)', r'\1 android:screenOrientation="sensorLandscape"', s, count=1)
+          home = '''
+                  <intent-filter>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.HOME" />
+                      <category android:name="android.intent.category.DEFAULT" />
+                  </intent-filter>'''
+          s = re.sub(r'(<category android:name="android.intent.category.LAUNCHER"\s*/>\s*</intent-filter>)', lambda x: x.group(1) + home, s, count=1)
+          open(m, "w", encoding="utf-8").write(s)
+          print(s)
+
+          st = "android/app/src/main/res/values/styles.xml"
+          t = open(st, encoding="utf-8").read()
+          t = re.sub(r'(<style name="AppTheme.NoActionBar"[^>]*>)', r'\1\n        <item name="android:windowFullscreen">true</item>', t, count=1)
+          open(st, "w", encoding="utf-8").write(t)
+          print(t)
+          PY
+
+      - name: Compilar APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Listar saida
+        run: find android/app/build/outputs -name "*.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pocketdesk-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
